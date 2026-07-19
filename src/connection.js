@@ -1,11 +1,64 @@
 import CDP from 'chrome-remote-interface';
+import { execFileSync } from 'child_process';
+import { existsSync, readFileSync } from 'fs';
 
 let client = null;
 let targetInfo = null;
+
+/**
+ * Detect whether the MCP server is running inside a container.
+ * In containers, 127.0.0.1 points at the container itself, not the host desktop
+ * where TradingView is running.
+ */
+export function isRunningInContainer() {
+  if (process.env.TV_MCP_IN_CONTAINER) {
+    return !/^(0|false|no)$/i.test(process.env.TV_MCP_IN_CONTAINER);
+  }
+  if (existsSync('/.dockerenv') || existsSync('/run/.containerenv')) return true;
+  try {
+    const cgroup = readFileSync('/proc/1/cgroup', 'utf8');
+    return /docker|containerd|kubepods|podman/i.test(cgroup);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve host.docker.internal to an IP address when possible.
+ * Chromium CDP rejects HTTP requests whose Host header is neither an IP address
+ * nor localhost. Reading /etc/hosts keeps this synchronous so CDP_HOST can be a
+ * module-level constant and still work with chrome-remote-interface.
+ */
+export function resolveHostDockerInternal() {
+  if (process.env.TV_HOST_DOCKER_INTERNAL_IP) return process.env.TV_HOST_DOCKER_INTERNAL_IP;
+  try {
+    const hosts = readFileSync('/etc/hosts', 'utf8');
+    const line = hosts.split('\n').find((entry) => /\bhost\.docker\.internal\b/.test(entry) && !entry.trim().startsWith('#'));
+    const ip = line?.trim().split(/\s+/)[0];
+    if (ip) return ip;
+  } catch {
+    // Fall through to NSS lookup.
+  }
+  try {
+    const out = execFileSync('getent', ['hosts', 'host.docker.internal'], { encoding: 'utf8', timeout: 1000 });
+    const ip = out.trim().split(/\s+/)[0];
+    if (ip) return ip;
+  } catch {
+    // Fall through to hostname fallback.
+  }
+  return 'host.docker.internal';
+}
+
+export function defaultCdpHost() {
+  return isRunningInContainer() ? resolveHostDockerInternal() : '127.0.0.1';
+}
+
 // Overridable via TV_CDP_HOST/TV_CDP_PORT (or CDP_HOST/CDP_PORT) env vars.
-// Default is 127.0.0.1, not localhost: on some Windows machines localhost
+// Host default is 127.0.0.1, not localhost: on some Windows machines localhost
 // resolves to ::1 first, and Electron's --remote-debugging-port only listens on IPv4.
-export const CDP_HOST = process.env.TV_CDP_HOST || process.env.CDP_HOST || '127.0.0.1';
+// Container default resolves host.docker.internal to an IP when available so
+// Chromium CDP accepts the Host header from Docker-hosted agents.
+export const CDP_HOST = process.env.TV_CDP_HOST || process.env.CDP_HOST || defaultCdpHost();
 export const CDP_PORT = Number(process.env.TV_CDP_PORT || process.env.CDP_PORT) || 9222;
 const MAX_RETRIES = 5;
 const BASE_DELAY = 500;
